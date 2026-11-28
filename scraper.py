@@ -4,73 +4,101 @@ from google import genai
 from google.genai import errors
 from pydantic import BaseModel, Field
 
-class FlatListing(BaseModel):
-    title: str = Field(description="Short title of the flat/room")
-    locality: str = Field(description="Bengaluru neighborhood, e.g. Indiranagar, Halasuru, HSR")
-    bhk_type: str = Field(description="1RK, 1BHK, 2BHK, 3BHK, or Shared Room")
-    monthly_rent_inr: int = Field(description="Monthly rent in INR (0 if not mentioned)")
-    deposit_inr: int = Field(description="Security deposit in INR (0 if not mentioned)")
-    is_broker: bool = Field(description="True if posted by a broker or mentions brokerage/service charge; False if direct owner/flatmate")
-    contact_info: str = Field(description="Phone number, WhatsApp, or 'Check Link' if not visible")
-    source: str = Field(description="NoBroker, Housing, Reddit, Facebook, or Other")
-    url: str = Field(description="Direct link to the listing")
+class FlatPin(BaseModel):
+    title: str = Field(description="Clean property summary, e.g. '2BHK Semi-Furnished near Halasuru Metro'")
+    listing_type: str = Field(description="'Whole Flat' or 'Room / Flatmate'")
+    locality: str = Field(description="Specific Bengaluru neighborhood or landmark")
+    metro_line: str = Field(description="'Purple Line', 'Green Line', 'Yellow Line', 'Pink Line', or 'Other'")
+    latitude: float = Field(description="Approximate Bengaluru latitude for this exact locality/landmark (e.g. 12.9784 for Indiranagar)")
+    longitude: float = Field(description="Approximate Bengaluru longitude for this exact locality/landmark (e.g. 77.6408 for Indiranagar)")
+    bhk_type: str = Field(description="'1 RK', '1 BHK', '2 BHK', '3 BHK', or '4+ BHK'")
+    monthly_rent_inr: int = Field(description="Monthly rent in INR (0 if unknown)")
+    deposit_inr: int = Field(description="Security deposit in INR (0 if unknown)")
+    furnishing: str = Field(description="'Furnished', 'Semi-Furnished', 'Unfurnished', or 'Not Specified'")
+    preferences: str = Field(description="Extracted rules/amenities like 'Veg only, Non-smoker, Covered parking' or 'Open to all'")
+    is_broker: bool = Field(description="True if broker/agency/service charge is mentioned; False if direct owner or flatmate")
+    contact_details: str = Field(description="Extracted phone number, WhatsApp, or social handle; 'Available on source post' if hidden")
+    source_url: str = Field(description="Original source URL")
 
-class ListingBatch(BaseModel):
-    listings: list[FlatListing]
+class FlatPinBatch(BaseModel):
+    flats: list[FlatPin]
 
-def fetch_raw_search_results(locality: str, bhk: str, serper_api_key: str) -> list[dict]:
-    """Queries Google Search via Serper across portals & social groups."""
+def enrich_with_firecrawl(url: str, firecrawl_key: str) -> str:
+    """Fetches full markdown text of a listing page if Firecrawl key is provided."""
+    if not firecrawl_key:
+        return ""
+    try:
+        res = requests.post(
+            "https://api.firecrawl.dev/v1/scrape",
+            headers={"Authorization": f"Bearer {firecrawl_key.strip()}", "Content-Type": "application/json"},
+            json={"url": url, "formats": ["markdown"], "onlyMainContent": True},
+            timeout=15
+        )
+        if res.status_code == 200:
+            return res.json().get("data", {}).get("markdown", "")[:3500]
+    except Exception:
+        pass
+    return ""
+
+def scrape_bengaluru_flats(locality: str, bhk: str, serper_key: str, gemini_key: str, firecrawl_key: str = "") -> list[dict]:
+    """Discovers public Bengaluru rental data and converts it into structured map pins."""
     queries = [
+        f'site:reddit.com/r/bangalore "{locality}" "{bhk}" OR "flatmate" OR "room" rent 2026',
+        f'site:facebook.com/groups "Flats and Flatmates Bangalore" "{locality}" "{bhk}"',
         f'site:nobroker.in "{locality}" "{bhk}" rent bangalore',
-        f'site:housing.com "{locality}" "{bhk}" rent bangalore',
-        f'site:reddit.com/r/bangalore "{locality}" "{bhk}" OR "flatmate" OR "flat" rent',
-        f'site:facebook.com/groups "Flats and Flatmates Bangalore" "{locality}" "{bhk}"'
+        f'site:housing.com "{locality}" "{bhk}" rent bangalore'
     ]
     
-    all_results = []
-    headers = {"X-API-KEY": serper_api_key.strip(), "Content-Type": "application/json"}
+    raw_items = []
+    headers = {"X-API-KEY": serper_key.strip(), "Content-Type": "application/json"}
     
     for q in queries:
-        response = requests.post(
+        res = requests.post(
             "https://google.serper.dev/search",
             headers=headers,
-            json={"q": q, "num": 10, "gl": "in"}
+            json={"q": q, "num": 8, "gl": "in"}
         )
-        if response.status_code == 200:
-            organic = response.json().get("organic", [])
-            for item in organic:
-                all_results.append({
+        if res.status_code == 200:
+            for item in res.json().get("organic", []):
+                link = item.get("link", "")
+                full_text = enrich_with_firecrawl(link, firecrawl_key) if firecrawl_key else ""
+                raw_items.append({
                     "title": item.get("title", ""),
                     "snippet": item.get("snippet", ""),
-                    "link": item.get("link", "")
+                    "full_page_content": full_text,
+                    "url": link
                 })
-    return all_results
 
-def parse_flats_with_ai(raw_results: list[dict], gemini_api_key: str) -> list[dict]:
-    """Uses Gemini to clean messy search snippets into structured flat data."""
-    if not raw_results:
+    if not raw_items:
         return []
-        
-    client = genai.Client(api_key=gemini_api_key.strip())
+
+    client = genai.Client(api_key=gemini_key.strip())
     prompt = f"""
-    Extract Bengaluru rental flat listings from these search results. 
-    Convert '25k' to 25000, '1.5L' to 150000. 
-    Flag is_broker=True if you see words like 'brokerage', 'service charge', '15 days rent', or agency names.
-    
-    Raw Data:
-    {json.dumps(raw_results)}
+    You are building a zero-brokerage Bengaluru rental data engine like bengaluru.rent.
+    Extract clean, structured flat and flatmate listings from these scraped records in {locality}, Bengaluru.
+    - Convert '25k' to 25000, '1.2L' to 120000.
+    - Estimate accurate Bengaluru latitude and longitude coordinates based on the specific street, metro station, or sub-locality mentioned (Bengaluru center is ~12.9716, 77.5946). Add tiny 0.001 offsets if multiple flats share the same neighborhood so pins don't overlap completely.
+    - Extract any phone numbers, WhatsApp contacts, or Reddit/FB usernames into contact_details.
+    - Flag is_broker=True if any brokerage, service charge, or real estate agency is detected.
+
+    Scraped Data:
+    {json.dumps(raw_items)}
     """
-    
-    try:
-        response = client.models.generate_content(
-            model="gemini-3.8-flash",
-            contents=prompt,
-            config={
-                "response_mime_type": "application/json",
-                "response_schema": ListingBatch,
-            },
-        )
-        parsed = json.loads(response.text)
-        return parsed.get("listings", [])
-    except errors.ClientError as e:
-        raise RuntimeError(f"Gemini API Error ({e.code}): {e.message}")
+
+    last_error = None
+    for model_id in ["gemini-3.8-flash", "gemini-3.5-flash-lite"]:
+        try:
+            response = client.models.generate_content(
+                model=model_id,
+                contents=prompt,
+                config={
+                    "response_mime_type": "application/json",
+                    "response_schema": FlatPinBatch,
+                },
+            )
+            return json.loads(response.text).get("flats", [])
+        except errors.ClientError as e:
+            last_error = e
+            continue
+
+    raise RuntimeError(f"Gemini API Error ({last_error.code}): {last_error.message}")
