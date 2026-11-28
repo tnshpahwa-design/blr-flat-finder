@@ -7,13 +7,23 @@ st.set_page_config(page_title="BLR Flat Finder", page_icon="🏠", layout="wide"
 st.title("🏠 Bengaluru Direct Flat & Flatmate Aggregator")
 st.caption("Scans NoBroker, Housing.com, Reddit, and public Facebook groups in one click.")
 
+# Automatically pull keys from Streamlit Secrets if available
+serper_key = st.secrets.get("SERPER_API_KEY", "")
+gemini_key = st.secrets.get("GEMINI_API_KEY", "")
+
 # Sidebar Controls
 with st.sidebar:
-    st.header("🔑 API Keys")
-    serper_key = st.text_input("Serper API Key", type="password")
-    gemini_key = st.text_input("Gemini API Key", type="password")
-    
-    st.divider()
+    # Only show manual input boxes if keys are NOT found in Secrets
+    if not serper_key or not gemini_key:
+        st.header("🔑 API Keys")
+        if not serper_key:
+            serper_key = st.text_input("Serper API Key", type="password")
+        if not gemini_key:
+            gemini_key = st.text_input("Gemini API Key", type="password")
+        st.divider()
+    else:
+        st.success("✅ API Keys loaded from Secrets")
+
     st.header("📍 Search Filters")
     locality = st.selectbox(
         "Bengaluru Locality",
@@ -28,7 +38,7 @@ with st.sidebar:
 # Main Execution
 if scan_btn:
     if not serper_key or not gemini_key:
-        st.error("Please paste both your Serper API Key and Gemini API Key in the sidebar first.")
+        st.error("Missing API keys. Please add them to Streamlit Secrets or paste them in the sidebar.")
     else:
         with st.spinner(f"Scanning portals & social feeds for {bhk} in {locality}..."):
             raw_data = fetch_raw_search_results(locality, bhk, serper_key)
@@ -38,16 +48,12 @@ if scan_btn:
             st.warning("No listings found. Try a broader locality or different BHK type.")
         else:
             df = pd.DataFrame(structured_flats)
-            
-            # Deduplicate by URL
             df = df.drop_duplicates(subset=["url"])
             
-            # Apply user filters
             if owner_only:
                 df = df[df["is_broker"] == False]
             df = df[(df["monthly_rent_inr"] == 0) | (df["monthly_rent_inr"] <= max_rent)]
             
-            # Summary Metrics
             col1, col2, col3 = st.columns(3)
             col1.metric("Flats Found", len(df))
             valid_rents = df[df["monthly_rent_inr"] > 0]["monthly_rent_inr"]
@@ -55,7 +61,6 @@ if scan_btn:
             col2.metric("Average Listed Rent", avg_rent)
             col3.metric("Direct Owner / No-Broker", len(df[df["is_broker"] == False]))
             
-            # Clean Table Display
             st.dataframe(
                 df,
                 column_config={
@@ -68,7 +73,6 @@ if scan_btn:
                 hide_index=True
             )
             
-            # Download Button
             csv = df.to_csv(index=False).encode("utf-8")
             st.download_button(
                 "📥 Download Flats as CSV",
