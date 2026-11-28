@@ -1,19 +1,19 @@
 import streamlit as st
 import pandas as pd
-from scraper import fetch_raw_search_results, parse_flats_with_ai
+import folium
+from streamlit_folium import st_folium
+from scraper import scrape_bengaluru_flats
 
-st.set_page_config(page_title="BLR Flat Finder", page_icon="🏠", layout="wide")
+st.set_page_config(page_title="BLR Rent Map & Data Engine", page_icon="📍", layout="wide")
 
-st.title("🏠 Bengaluru Direct Flat & Flatmate Aggregator")
-st.caption("Scans NoBroker, Housing.com, Reddit, and public Facebook groups in one click.")
+st.title("📍 Bengaluru Direct Rent Map & Flat Data Engine")
+st.caption("Scrapes live owner & flatmate data across Bengaluru — real rents, metro lines, zero brokerage.")
 
-# Automatically pull keys from Streamlit Secrets if available
 serper_key = st.secrets.get("SERPER_API_KEY", "")
 gemini_key = st.secrets.get("GEMINI_API_KEY", "")
+firecrawl_key = st.secrets.get("FIRECRAWL_API_KEY", "")
 
-# Sidebar Controls
 with st.sidebar:
-    # Only show manual input boxes if keys are NOT found in Secrets
     if not serper_key or not gemini_key:
         st.header("🔑 API Keys")
         if not serper_key:
@@ -22,61 +22,94 @@ with st.sidebar:
             gemini_key = st.text_input("Gemini API Key", type="password")
         st.divider()
     else:
-        st.success("✅ API Keys loaded from Secrets")
+        st.success("✅ API Keys active")
 
-    st.header("📍 Search Filters")
+    st.header("🎯 Target Micro-Market")
     locality = st.selectbox(
-        "Bengaluru Locality",
-        ["Indiranagar", "Halasuru", "Koramangala", "HSR Layout", "MG Road", "Domlur", "Whitefield", "Bellandur", "Jayanagar"]
+        "Neighborhood",
+        ["Indiranagar", "Halasuru", "Koramangala", "HSR Layout", "MG Road", "Domlur", "Whitefield", "Bellandur", "Jayanagar", "Malleswaram"]
     )
-    bhk = st.selectbox("Flat Type", ["1 RK", "1 BHK", "2 BHK", "3 BHK"])
-    max_rent = st.number_input("Max Monthly Rent (₹)", min_value=5000, max_value=200000, value=35000, step=1000)
-    owner_only = st.checkbox("Hide Brokers (Direct Owner / Flatmate Only)", value=True)
+    bhk = st.selectbox("Configuration", ["1 RK", "1 BHK", "2 BHK", "3 BHK"])
+    listing_filter = st.radio("Looking For", ["All", "Whole Flat", "Room / Flatmate"])
+    max_rent = st.slider("Max Monthly Rent (₹)", min_value=5000, max_value=120000, value=40000, step=1000)
+    owner_only = st.checkbox("Strict Zero-Brokerage Only", value=True)
     
-    scan_btn = st.button("🔍 Scan Bengaluru Web", type="primary", use_container_width=True)
+    scan_btn = st.button("🚀 Scrape & Map Flats", type="primary", use_container_width=True)
 
-# Main Execution
+if "flat_data" not in st.session_state:
+    st.session_state.flat_data = []
+
 if scan_btn:
     if not serper_key or not gemini_key:
-        st.error("Missing API keys. Please add them to Streamlit Secrets or paste them in the sidebar.")
+        st.error("Add SERPER_API_KEY and GEMINI_API_KEY in Streamlit Secrets first.")
     else:
-        with st.spinner(f"Scanning portals & social feeds for {bhk} in {locality}..."):
-            raw_data = fetch_raw_search_results(locality, bhk, serper_key)
-            structured_flats = parse_flats_with_ai(raw_data, gemini_key)
-            
-        if not structured_flats:
-            st.warning("No listings found. Try a broader locality or different BHK type.")
-        else:
-            df = pd.DataFrame(structured_flats)
-            df = df.drop_duplicates(subset=["url"])
-            
-            if owner_only:
-                df = df[df["is_broker"] == False]
-            df = df[(df["monthly_rent_inr"] == 0) | (df["monthly_rent_inr"] <= max_rent)]
-            
-            col1, col2, col3 = st.columns(3)
-            col1.metric("Flats Found", len(df))
-            valid_rents = df[df["monthly_rent_inr"] > 0]["monthly_rent_inr"]
-            avg_rent = f"₹{int(valid_rents.mean()):,}" if not valid_rents.empty else "N/A"
-            col2.metric("Average Listed Rent", avg_rent)
-            col3.metric("Direct Owner / No-Broker", len(df[df["is_broker"] == False]))
-            
-            st.dataframe(
-                df,
-                column_config={
-                    "url": st.column_config.LinkColumn("Listing Link", display_text="Open Post 🔗"),
-                    "monthly_rent_inr": st.column_config.NumberColumn("Rent (₹)", format="₹%d"),
-                    "deposit_inr": st.column_config.NumberColumn("Deposit (₹)", format="₹%d"),
-                    "is_broker": st.column_config.CheckboxColumn("Broker?")
-                },
-                use_container_width=True,
-                hide_index=True
+        with st.spinner(f"Scraping & geocoding {bhk} data in {locality}..."):
+            st.session_state.flat_data = scrape_bengaluru_flats(
+                locality, bhk, serper_key, gemini_key, firecrawl_key
             )
-            
-            csv = df.to_csv(index=False).encode("utf-8")
-            st.download_button(
-                "📥 Download Flats as CSV",
-                data=csv,
-                file_name=f"blr_flats_{locality.lower()}_{bhk.replace(' ', '')}.csv",
-                mime="text/csv"
-            )
+
+if st.session_state.flat_data:
+    df = pd.DataFrame(st.session_state.flat_data).drop_duplicates(subset=["source_url"])
+    
+    if owner_only:
+        df = df[df["is_broker"] == False]
+    if listing_filter != "All":
+        df = df[df["listing_type"] == listing_filter]
+    df = df[(df["monthly_rent_inr"] == 0) | (df["monthly_rent_inr"] <= max_rent)]
+
+    # Top Rent Benchmark Bar
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("Mapped Pins", len(df))
+    valid_rents = df[df["monthly_rent_inr"] > 0]["monthly_rent_inr"]
+    c2.metric("Median Area Rent", f"₹{int(valid_rents.median()):,}" if not valid_rents.empty else "N/A")
+    valid_deps = df[df["deposit_inr"] > 0]["deposit_inr"]
+    c3.metric("Median Deposit", f"₹{int(valid_deps.median()):,}" if not valid_deps.empty else "N/A")
+    c4.metric("Direct Contacts Found", len(df[~df["contact_details"].str.contains("Available on source", na=False)]))
+
+    # Interactive Bengaluru Map
+    st.subheader("🗺️ Live Rent Map")
+    center_lat = df["latitude"].mean() if not df.empty else 12.9716
+    center_lng = df["longitude"].mean() if not df.empty else 77.5946
+    m = folium.Map(location=[center_lat, center_lng], zoom_start=14, tiles="CartoDB positron")
+
+    for _, row in df.iterrows():
+        pin_color = "green" if row["listing_type"] == "Whole Flat" else "blue"
+        rent_label = f"₹{row['monthly_rent_inr']:,}/mo" if row["monthly_rent_inr"] > 0 else "Rent on request"
+        popup_html = f"""
+        <b>{row['title']}</b><br>
+        <b>Type:</b> {row['listing_type']} ({row['bhk_type']})<br>
+        <b>Rent:</b> {rent_label} | <b>Deposit:</b> ₹{row['deposit_inr']:,}<br>
+        <b>Metro:</b> {row['metro_line']}<br>
+        <b>Details:</b> {row['preferences']}<br>
+        <b>Contact:</b> {row['contact_details']}
+        """
+        folium.Marker(
+            [row["latitude"], row["longitude"]],
+            popup=folium.Popup(popup_html, max_width=280),
+            tooltip=f"{row['bhk_type']} • {rent_label}",
+            icon=folium.Icon(color=pin_color, icon="home")
+        ).add_to(m)
+
+    st_folium(m, width=None, height=450, returned_objects=[])
+
+    # Structured Property Cards (No raw link clutter)
+    st.subheader("📋 Extracted Flat & Flatmate Data")
+    for _, row in df.iterrows():
+        with st.container(border=True):
+            col_a, col_b, col_c = st.columns([3, 1.5, 1.5])
+            with col_a:
+                badge = "🟢 WHOLE FLAT" if row["listing_type"] == "Whole Flat" else "🔵 FLATMATE / ROOM"
+                st.markdown(f"**{badge} • {row['title']}**")
+                st.caption(f"📍 {row['locality']} ({row['metro_line']})  |  🛋️ {row['furnishing']}  |  ✨ {row['preferences']}")
+            with col_b:
+                rent_str = f"₹{row['monthly_rent_inr']:,}/mo" if row["monthly_rent_inr"] > 0 else "Check Contact"
+                dep_str = f"₹{row['deposit_inr']:,}" if row["deposit_inr"] > 0 else "Not listed"
+                st.markdown(f"**Rent:** {rent_str}")
+                st.caption(f"Deposit: {dep_str}")
+            with col_c:
+                st.markdown(f"**Contact:** `{row['contact_details']}`")
+                st.link_button("Verify Original Post", row["source_url"], use_container_width=True)
+
+    # Export Full Dataset
+    csv = df.to_csv(index=False).encode("utf-8")
+    st.download_button("📥 Download Complete Dataset (CSV)", csv, f"blr_rent_data_{locality.lower()}.csv", "text/csv")
