@@ -2,3 +2,5 @@ streamlit
 requests
 pandas
 google-genai
+folium
+streamlit-folium
