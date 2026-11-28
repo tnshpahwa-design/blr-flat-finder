@@ -1,10 +1,9 @@
-import os
 import json
 import requests
 from google import genai
+from google.genai import errors
 from pydantic import BaseModel, Field
 
-# 1. Define the exact fields we want AI to extract from every listing
 class FlatListing(BaseModel):
     title: str = Field(description="Short title of the flat/room")
     locality: str = Field(description="Bengaluru neighborhood, e.g. Indiranagar, Halasuru, HSR")
@@ -29,7 +28,7 @@ def fetch_raw_search_results(locality: str, bhk: str, serper_api_key: str) -> li
     ]
     
     all_results = []
-    headers = {"X-API-KEY": serper_api_key, "Content-Type": "application/json"}
+    headers = {"X-API-KEY": serper_api_key.strip(), "Content-Type": "application/json"}
     
     for q in queries:
         response = requests.post(
@@ -52,7 +51,7 @@ def parse_flats_with_ai(raw_results: list[dict], gemini_api_key: str) -> list[di
     if not raw_results:
         return []
         
-    client = genai.Client(api_key=gemini_api_key)
+    client = genai.Client(api_key=gemini_api_key.strip())
     prompt = f"""
     Extract Bengaluru rental flat listings from these search results. 
     Convert '25k' to 25000, '1.5L' to 150000. 
@@ -62,14 +61,16 @@ def parse_flats_with_ai(raw_results: list[dict], gemini_api_key: str) -> list[di
     {json.dumps(raw_results)}
     """
     
-    response = client.models.generate_content(
-        model="gemini-2.5-flash",
-        contents=prompt,
-        config={
-            "response_mime_type": "application/json",
-            "response_schema": ListingBatch,
-        },
-    )
-    
-    parsed = json.loads(response.text)
-    return parsed.get("listings", [])
+    try:
+        response = client.models.generate_content(
+            model="gemini-3.8-flash",
+            contents=prompt,
+            config={
+                "response_mime_type": "application/json",
+                "response_schema": ListingBatch,
+            },
+        )
+        parsed = json.loads(response.text)
+        return parsed.get("listings", [])
+    except errors.ClientError as e:
+        raise RuntimeError(f"Gemini API Error ({e.code}): {e.message}")
